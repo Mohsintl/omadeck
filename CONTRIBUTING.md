@@ -39,6 +39,7 @@ OmaDeck runs locally on your Linux machine with Python 3.11+ and Hyprland.
    ```bash
    cd e2e && npm install && npm run test:e2e
    ```
+   The [mobile tests](mobile/README.md) run the same deck in Chrome on an Android emulator, for touch, long press, the on-screen keyboard and rotation. CI runs them too; locally they need the Android SDK.
 
 ---
 
