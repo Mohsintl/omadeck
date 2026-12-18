@@ -372,6 +372,45 @@ def _ca_valid(ca_path: Path, min_seconds: int = 86400) -> bool:
         return False
 
 
+# What the CA's nameConstraints allow a leaf to name. An address outside these
+# would make the phone reject the whole certificate.
+_CERT_NETS = [ipaddress.ip_network(n) for n in
+              ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10")]
+_CERT_MAX_HOSTS = 8
+
+
+def _local_ipv4s() -> list[str]:
+    """Every IPv4 address on this machine's interfaces, loopback excluded."""
+    try:
+        out = subprocess.run(["ip", "-j", "-4", "addr"], capture_output=True,
+                             text=True, timeout=3).stdout
+        found = [a.get("local", "") for iface in json.loads(out or "[]")
+                 for a in iface.get("addr_info", [])]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        found = []
+    return [a for a in found if a and not a.startswith("127.")]
+
+
+def _cert_hosts(host: str, previous: list[str]) -> list[str]:
+    """The addresses the leaf certificate should name.
+
+    All of this machine's addresses, not just the one picked for the pairing
+    link, plus the ones it named before. At boot the service can start before
+    Wi-Fi is up and see only the Tailscale address; a certificate for that
+    alone made the installed app on the phone, which opens the LAN address,
+    report an insecure connection until the next restart.
+    """
+    wanted: list[str] = []
+    for h in [host, *_local_ipv4s(), *previous]:
+        try:
+            ip = ipaddress.ip_address(h)
+        except ValueError:
+            continue
+        if ip.version == 4 and any(ip in net for net in _CERT_NETS) and h not in wanted:
+            wanted.append(h)
+    return wanted[:_CERT_MAX_HOSTS]
+
+
 def _ensure_tls(host: str) -> tuple[Path, Path] | None:
     """Create (or reuse) a leaf cert for `host`, signed by a local CA.
 
@@ -415,14 +454,16 @@ def _ensure_tls(host: str) -> tuple[Path, Path] | None:
 
         # Re-issue the leaf when the LAN address changes, when the CA was regenerated,
         # or when the leaf nears expiration.
-        current = ""
+        previous: list[str] = []
         try:
-            current = CERT_HOST_FILE.read_text().strip()
+            previous = CERT_HOST_FILE.read_text().split()
         except OSError:
             pass
+        hosts = _cert_hosts(host, previous)
         leaf_valid = (
             not ca_regenerated
-            and current == host
+            and set(hosts) <= set(previous)
+            and (host in previous or not hosts)
             and CERT_FILE.exists()
             and KEY_FILE.exists()
             and _cert_valid(CERT_FILE, 86400)
@@ -434,12 +475,14 @@ def _ensure_tls(host: str) -> tuple[Path, Path] | None:
                 name = socket.gethostname()
             except Exception:
                 name = "omarchy"
-            san_items = ["IP:127.0.0.1", "DNS:localhost", f"DNS:{name}.local"]
+            san_items = [f"IP:{h}" for h in hosts]
             try:
                 ipaddress.ip_address(host)
-                san_items.insert(0, f"IP:{host}")
+                if host not in hosts:
+                    san_items.insert(0, f"IP:{host}")
             except ValueError:
                 san_items.insert(0, f"DNS:{host}")
+            san_items += ["IP:127.0.0.1", "DNS:localhost", f"DNS:{name}.local"]
             ext.write_text(
                 f"subjectAltName={','.join(san_items)}\n"
                 "basicConstraints=CA:FALSE\n"
@@ -454,13 +497,13 @@ def _ensure_tls(host: str) -> tuple[Path, Path] | None:
                      "-CAcreateserial", "-days", "397",
                      "-extfile", str(ext), "-out", str(CERT_FILE))
             KEY_FILE.chmod(0o600)
-            CERT_HOST_FILE.write_text(host + "\n")
+            CERT_HOST_FILE.write_text("\n".join(hosts or [host]) + "\n")
             for tmp in (csr, ext):
                 try:
                     tmp.unlink()
                 except OSError:
                     pass
-            print(f"  issued a certificate for {host}")
+            print(f"  issued a certificate for {', '.join(hosts or [host])}")
         return CERT_FILE, KEY_FILE
     except Exception as exc:
         print(f"  https unavailable ({exc})")
